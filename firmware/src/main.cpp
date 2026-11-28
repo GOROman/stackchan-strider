@@ -19,11 +19,14 @@ constexpr int PITCH_CENTER = 30;
 constexpr int PITCH_MAX = 60;
 constexpr int DRIVE_MIN = 10;
 constexpr int DRIVE_MAX = 100;
+constexpr uint8_t TURN_LEFT = 3;
+constexpr uint8_t TURN_RIGHT = 4;
+constexpr float TURN_MODULATION = 0.25f;
 constexpr uint32_t BRAKE_MS = 320;
 constexpr uint32_t BRAKE_STEP_MS = 20;
 
 struct Command {
-    uint8_t direction;  // 0 stop, 1 forward, 2 reverse
+    uint8_t direction;  // 0 stop, 1 forward, 2 reverse, 3 left, 4 right
     uint8_t speed;
     uint8_t pitch;
     uint8_t flags;  // bit 0 invert, bit 1 animate
@@ -39,6 +42,7 @@ uint32_t pendingAt = 0;
 uint32_t lastCommandAt = 0;
 uint32_t reactionUntil = 0;
 uint32_t lastAnimationAt = 0;
+uint32_t lastTurnAt = 0;
 int lastPitchTarget = -1;
 int driveOutput = 0;
 int brakeFrom = 0;
@@ -65,9 +69,17 @@ void applyDrive(uint32_t now) {
     }
 
     brakeFrom = 0;
-    const int direction = active.direction == 1 ? 1 : -1;
+    const int direction = active.direction == 2 ? -1 : 1;
     const int sign = (active.flags & 1) ? 1 : -1;
-    setDriveOutput(direction * sign * active.speed * 10);
+    int output = active.speed * 10;
+    if (active.direction >= TURN_LEFT) {
+        lastTurnAt = now;
+        const int yaw = M5StackChan.Motion.getCurrentYawAngle();
+        const float phase = cosf(PI * yaw / YAW_REPORT_LIMIT);
+        const float bias = active.direction == TURN_LEFT ? phase : -phase;
+        output = lroundf(min(output, 800) * (1.0f + TURN_MODULATION * bias));
+    }
+    setDriveOutput(direction * sign * output);
 }
 
 void updateBraking(uint32_t now) {
@@ -133,7 +145,7 @@ void updateAnimation(uint32_t now) {
 void publishState() {
     const uint16_t mv = constrain(lroundf(M5StackChan.getBatteryVoltage() * 1000), 0L, 65535L);
     const uint8_t value[]{active.direction, active.speed, active.pitch, active.flags,
-                          static_cast<uint8_t>(mv), static_cast<uint8_t>(mv >> 8), DRIVE_MAX};
+                          static_cast<uint8_t>(mv), static_cast<uint8_t>(mv >> 8), DRIVE_MAX, TURN_RIGHT};
     state->setValue(value, sizeof(value));
 }
 
@@ -185,7 +197,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         }
         const uint8_t* data = characteristic->getData();
         const Command command{data[0], data[1], data[2], data[3]};
-        if (command.direction > 2 || command.speed < DRIVE_MIN || command.speed > DRIVE_MAX ||
+        if (command.direction > TURN_RIGHT || command.speed < DRIVE_MIN || command.speed > DRIVE_MAX ||
             command.pitch > PITCH_MAX || command.flags > 3) {
             return;
         }
@@ -272,6 +284,9 @@ void loop() {
         lastAnimationAt = now - ANIMATION_INTERVAL_MS;
         setDriveOutput(0);
         publishState();
+    }
+    if (active.direction >= TURN_LEFT && now - lastTurnAt >= BRAKE_STEP_MS) {
+        applyDrive(now);
     }
     updateBraking(now);
     updateAnimation(now);

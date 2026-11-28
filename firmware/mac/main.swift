@@ -9,7 +9,7 @@ private let yellow = NSColor(srgbRed: 1, green: 0.89, blue: 0.36, alpha: 1)
 
 final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var onStatus: (String) -> Void = { _ in }
-    var onReady: (Int, UInt8, Int) -> Void = { _, _, _ in }
+    var onReady: (Int, UInt8, Int, Bool) -> Void = { _, _, _, _ in }
     var onClosed: () -> Void = {}
     private lazy var manager = CBCentralManager(delegate: self, queue: .main)
     private var peripheral: CBPeripheral?
@@ -130,7 +130,7 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         verified = true
         onStatus("\(device.name ?? "Strider") に接続")
         let maxDrive = state.count >= 7 ? min(100, max(10, Int(state[6]))) : 60
-        onReady(min(Int(state[2]), 60), state[3] & 3, maxDrive)
+        onReady(min(Int(state[2]), 60), state[3] & 3, maxDrive, state.count >= 8 && state[7] >= 4)
     }
 
     func peripheral(_ device: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -141,19 +141,17 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 }
 
 final class ControlPad: NSView {
-    var onDrive: (CGFloat) -> Void = { _ in }
-    var onPitch: (Int) -> Void = { _ in }
+    var onDrive: (NSPoint) -> Void = { _ in }
     var enabled = false { didSet { if !enabled { stop(animated: false) }; needsDisplay = true } }
-    var pitch = 30 { didSet { needsDisplay = true } }
-    private var drive: CGFloat = 0
+    private var stick = NSPoint.zero
     private var returnTimer: Timer?
     private var driveTouch: NSTouch?
-    private var pitchTouch: NSTouch?
     private var mouseDrag = false
-    private var origin: CGFloat = 0
-    private var pitchOrigin = 30
-    private var cursor: NSPoint?
-    private var track: NSRect { bounds.insetBy(dx: 18, dy: 18) }
+    private var origin = NSPoint.zero
+    private var radius: CGFloat { max(1, min(bounds.width, bounds.height) / 2 - 30) }
+    private var center: NSPoint { NSPoint(x: bounds.midX, y: bounds.midY) }
+    private let knobRadius: CGFloat = 23
+    private var travel: CGFloat { max(1, radius - knobRadius) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -164,7 +162,6 @@ final class ControlPad: NSView {
 
     func stop(animated: Bool = true) {
         driveTouch = nil
-        pitchTouch = nil
         mouseDrag = false
         neutral(animated: animated)
     }
@@ -172,19 +169,19 @@ final class ControlPad: NSView {
     private func neutral(animated: Bool = true) {
         returnTimer?.invalidate()
         returnTimer = nil
-        cursor = nil
-        onDrive(0)
-        if !animated || drive == 0 {
-            drive = 0
+        onDrive(.zero)
+        if !animated || stick == .zero {
+            stick = .zero
             needsDisplay = true
             return
         }
-        let from = drive
+        let from = stick
         let started = ProcessInfo.processInfo.systemUptime
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let remaining = max(0, 1 - (ProcessInfo.processInfo.systemUptime - started) / 0.32)
-            self.drive = from * CGFloat(remaining * remaining)
+            let scale = CGFloat(remaining * remaining)
+            self.stick = NSPoint(x: from.x * scale, y: from.y * scale)
             self.needsDisplay = true
             if remaining == 0 {
                 timer.invalidate()
@@ -199,58 +196,48 @@ final class ControlPad: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.setFill()
         bounds.fill()
-        let box = track
-        guard box.width > 0, box.height > 0 else { return }
-        let shape = NSBezierPath(roundedRect: box, xRadius: 22, yRadius: 22)
-        NSGraphicsContext.saveGraphicsState()
-        shape.addClip()
-        yellow.setFill()
-        NSRect(x: box.minX, y: box.minY, width: box.width, height: box.height / 2).fill()
-        cyan.setFill()
-        NSRect(x: box.minX, y: box.midY, width: box.width, height: box.height / 2).fill()
-        NSColor.black.setFill()
-        NSRect(x: box.minX, y: box.midY - 2, width: box.width, height: 4).fill()
-        NSGraphicsContext.restoreGraphicsState()
+        let base = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        NSColor(white: 0.12, alpha: 1).setFill()
+        let rim = NSBezierPath(ovalIn: base)
+        rim.fill()
+        NSColor(white: 0.30, alpha: 1).setStroke()
+        rim.lineWidth = 2
+        rim.stroke()
 
-        let y = box.midY + drive * max(0, box.height / 2 - 25)
-        let thumb = NSRect(x: box.midX - 46, y: y - 19, width: 92, height: 38)
-        NSColor.black.setFill()
-        NSBezierPath(roundedRect: thumb, xRadius: 14, yRadius: 14).fill()
-        if let cursor {
-            let ring = NSBezierPath(ovalIn: NSRect(x: cursor.x - 26, y: cursor.y - 26, width: 52, height: 52))
-            NSColor.black.setStroke()
-            ring.lineWidth = 9
-            ring.stroke()
-            yellow.setStroke()
-            ring.lineWidth = 4
-            ring.stroke()
-        }
-        let ink: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 15), .foregroundColor: NSColor.black]
-        let top = enabled ? "前進" : "未接続"
-        (top as NSString).draw(at: NSPoint(x: box.minX + 14, y: box.maxY - 26), withAttributes: ink)
-        ("後退" as NSString).draw(at: NSPoint(x: box.minX + 14, y: box.minY + 8), withAttributes: ink)
+        let axis = NSBezierPath()
+        axis.move(to: NSPoint(x: center.x - travel, y: center.y))
+        axis.line(to: NSPoint(x: center.x + travel, y: center.y))
+        axis.move(to: NSPoint(x: center.x, y: center.y - travel))
+        axis.line(to: NSPoint(x: center.x, y: center.y + travel))
+        axis.stroke()
+
+        let knob = NSRect(x: center.x + stick.x * travel - knobRadius,
+                          y: center.y + stick.y * travel - knobRadius,
+                          width: knobRadius * 2, height: knobRadius * 2)
+        (enabled ? cyan : .darkGray).setFill()
+        NSBezierPath(ovalIn: knob).fill()
     }
 
-    private func updateDrive(_ value: CGFloat, at point: NSPoint) {
+    private func updateStick(x: CGFloat, y: CGFloat) {
         returnTimer?.invalidate()
         returnTimer = nil
-        let value = min(1, max(-1, value))
-        drive = abs(value) < 0.035 ? 0 : value
-        cursor = point
-        onDrive(drive)
+        let scale = max(1, hypot(x, y))
+        stick = NSPoint(x: x / scale, y: y / scale)
+        onDrive(stick)
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard enabled, driveTouch == nil else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard enabled, driveTouch == nil, hypot(point.x - center.x, point.y - center.y) <= radius else { return }
         mouseDrag = true
         mouseDragged(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard mouseDrag, track.height > 0 else { return }
+        guard mouseDrag else { return }
         let point = convert(event.locationInWindow, from: nil)
-        updateDrive((point.y - track.midY) / (track.height / 2), at: point)
+        updateStick(x: (point.x - center.x) / travel, y: (point.y - center.y) / travel)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -259,38 +246,28 @@ final class ControlPad: NSView {
 
     override func touchesBegan(with event: NSEvent) {
         guard enabled, !mouseDrag, window?.isKeyWindow == true else { return }
-        for touch in event.touches(matching: .began, in: self) {
-            if driveTouch == nil && pitchTouch == nil {
-                driveTouch = touch
-                origin = touch.normalizedPosition.y
-                updateDrive(0, at: NSPoint(x: track.midX, y: track.midY))
-            } else if driveTouch != nil && pitchTouch == nil {
-                pitchTouch = touch
-                pitchOrigin = pitch
-            }
-        }
+        guard driveTouch == nil, let touch = event.touches(matching: .began, in: self).first else { return }
+        driveTouch = touch
+        origin = touch.normalizedPosition
+        updateStick(x: 0, y: 0)
     }
 
     override func touchesMoved(with event: NSEvent) {
-        for touch in event.touches(matching: .moved, in: self) {
-            let point = touch.normalizedPosition
-            if driveTouch?.identity.isEqual(touch.identity) == true {
-                let delta = point.y - origin
-                let available = delta >= 0 ? 1 - origin : origin
-                let travel = max(0.10, available * 0.75)
-                let value = delta / travel
-                let y = track.midY + min(1, max(-1, value)) * track.height / 2
-                updateDrive(value, at: NSPoint(x: track.minX + point.x * track.width, y: y))
-            } else if let second = pitchTouch, second.identity.isEqual(touch.identity) {
-                onPitch(min(60, max(0, pitchOrigin + Int(((point.y - second.normalizedPosition.y) * 60).rounded()))))
-            }
-        }
+        guard let driveTouch,
+              let touch = event.touches(matching: .moved, in: self).first(where: {
+                  driveTouch.identity.isEqual($0.identity)
+              }) else { return }
+        let point = touch.normalizedPosition
+        let x = point.x - origin.x
+        let y = point.y - origin.y
+        let horizontal = max(0.10, (x >= 0 ? 1 - origin.x : origin.x) * 0.75)
+        let vertical = max(0.10, (y >= 0 ? 1 - origin.y : origin.y) * 0.75)
+        updateStick(x: x / horizontal, y: y / vertical)
     }
 
     override func touchesEnded(with event: NSEvent) {
         for touch in event.touches(matching: .ended, in: self) {
             if driveTouch?.identity.isEqual(touch.identity) == true { driveTouch = nil; neutral() }
-            if pitchTouch?.identity.isEqual(touch.identity) == true { pitchTouch = nil }
         }
     }
 
@@ -308,12 +285,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let center = NSButton(title: "センタリング", target: nil, action: nil)
     private let halt = NSButton(title: "停止", target: nil, action: nil)
     private let animate = NSButton(checkboxWithTitle: "歩行に連動して顔を動かす", target: nil, action: nil)
-    private let invert = NSButton(checkboxWithTitle: "前進と後退を入れ替える", target: nil, action: nil)
+    private let invert = NSButton(checkboxWithTitle: "ヨーの回転方向を反転", target: nil, action: nil)
     private var window: NSWindow!
     private var heartbeat: Timer?
     private var direction = 0
     private var speed = 35
     private var maxDrive = 60
+    private var supportsPhaseSteering = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 530),
@@ -330,7 +308,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.textColor = cyan
         motion.font = .monospacedDigitSystemFont(ofSize: 24, weight: .bold)
         motion.textColor = yellow
-        let help = NSTextField(wrappingLabelWithString: "カーソルを縦スライダーの上へ。\n1 本指を上下に動かして歩行、2 本目で顔の角度を調整。\n歩行側の指を離すと停止します。クリックドラッグも使えます。")
+        let help = NSTextField(wrappingLabelWithString: "丸いスティックをドラッグ。上で前進、下で後進。左右で位相旋回を試し、離すと停止します。")
         help.maximumNumberOfLines = 0
         help.textColor = cyan
 
@@ -367,12 +345,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.action = #selector(send)
         }
         pad.onDrive = { [weak self] in self?.drive($0) }
-        pad.onPitch = { [weak self] in self?.setPitch($0) }
         link.onStatus = { [weak self] in self?.status.stringValue = $0 }
         link.onClosed = { [weak self] in self?.setConnected(false) }
-        link.onReady = { [weak self] angle, flags, maxDrive in
+        link.onReady = { [weak self] angle, flags, maxDrive, supportsPhaseSteering in
             guard let self else { return }
             self.maxDrive = maxDrive
+            self.supportsPhaseSteering = supportsPhaseSteering
             self.speed = min(self.speed, maxDrive)
             self.animate.state = flags & 2 != 0 ? .on : .off
             self.invert.state = flags & 1 != 0 ? .on : .off
@@ -396,17 +374,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for control in [pitch, animate, invert, center, halt] { control.isEnabled = value }
     }
 
-    private func drive(_ value: CGFloat) {
-        direction = value > 0 ? 1 : value < 0 ? 2 : 0
-        if direction != 0 { speed = 9 + max(1, Int((abs(value) * CGFloat(maxDrive - 9)).rounded())) }
-        motion.stringValue = direction == 0 ? "停止" : "\(direction == 1 ? "前進" : "後退") \(speed)%"
+    private func drive(_ stick: NSPoint) {
+        let walking = abs(stick.y) >= abs(stick.x)
+        let value = walking ? stick.y : stick.x
+        if abs(value) < 0.035 {
+            direction = 0
+            motion.stringValue = "停止"
+        } else if !walking && !supportsPhaseSteering {
+            direction = 0
+            motion.stringValue = "本体の更新が必要"
+        } else {
+            let limit = walking ? maxDrive : min(maxDrive, 80)
+            speed = 9 + max(1, Int((abs(value) * CGFloat(limit - 9)).rounded()))
+            direction = walking ? (value > 0 ? 1 : 2) : (value > 0 ? 4 : 3)
+            let label = walking ? (value > 0 ? "前進" : "後進") : (value > 0 ? "右旋回試行" : "左旋回試行")
+            motion.stringValue = "\(label) \(speed)%"
+        }
         send()
     }
 
     private func setPitch(_ value: Int) {
         pitch.integerValue = value
         pitchLabel.stringValue = "顔の上下角度 \(value)°"
-        pad.pitch = value
         send()
     }
 
